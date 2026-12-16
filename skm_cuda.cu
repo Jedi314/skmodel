@@ -429,69 +429,74 @@ int main(int argc, char** argv) {
     vector<double> w(sz, 0.0);
     set_border(w);
 
-    vector<double> r(sz, 0.0), z(sz, 0.0), p(sz, 0.0), Ap(sz, 0.0);
+    prepare_gpu(w, G, Q, rank);
+    const dim3 block(32, 8);
+    const dim3 grid((ny + block.x - 1) / block.x, (nx + block.y - 1) / block.y);
+    const double diag = 2.0 / (h1*h1) + 2.0 / (h2*h2);
+
     MPI_Barrier(cart);
     double t0 = MPI_Wtime();
 
-    residual(w,r,G,Q);
-    vector<double> B = r;
-    preconditioner(r,z,Q);
-    p = z;
-    double zr = dot(z,r);
+    exchange_gpu(gpu.w);
+    A_gpu(gpu.w, gpu.r);
+    residual_gpu<<<grid, block>>>(gpu.r, gpu.G, nx, ny, ldy);
+    const size_t row_bytes = static_cast<size_t>(ldy) * sizeof(double);
+    const size_t inner_bytes = static_cast<size_t>(ny) * sizeof(double);
+    const size_t first_inner = idx(1,1);
+    if (cudaMemcpy2D(gpu.B + first_inner, row_bytes, gpu.r + first_inner, row_bytes, 
+        inner_bytes, nx, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+        fprintf(stderr, "Rank %d: can't copy initial residual\n", rank);
+        MPI_Abort(cart, EXIT_FAILURE);
+    }
+    precondition_gpu<<<grid, block>>>(gpu.r, gpu.z, gpu.Q, nx, ny, ldy, diag);
+    update_direction_gpu<<<grid, block>>>(gpu.p, gpu.z, nx, ny, ldy, 0.0);
+    double zr = dot_gpu(gpu.z, gpu.r);
     int k = 0, restart_counter = 0, max_k = (M-1)*(N-1);
     double J_prev = 0;
     bool restart_flg = false;
     const char* stop = "max_k";
-    double diff = 0;
     while (k < max_k) {
         k++;
-        exchange(p);
-        A(p,Ap,Q);
-        double alpha = zr / dot(Ap,p);
-        #pragma omp parallel for collapse(2)
-        for (int i=1; i<=nx; i++)
-            for (int j=1; j<=ny; j++) {
-                int ij = idx(i,j);
-                w[ij] += alpha * p[ij];
-                r[ij] -= alpha * Ap[ij];
-            }
-        double J = -0.5 * (dot(B,w)+dot(r,w));
-        if (J > J_prev + 1e-10*fabs(J_prev)) {
-            #pragma omp parallel for collapse(2)
-            for (int i=1; i<=nx; i++)
-                for (int j=1; j<=ny; j++) {
-                    int ij = idx(i,j);
-                    w[ij] -= alpha * p[ij];
-                }
+        exchange_gpu(gpu.p);
+        A_gpu(gpu.p, gpu.Ap);
+        const double alpha = zr / dot_gpu(gpu.Ap, gpu.p);
+        update_solution_gpu<<<grid, block>>>(gpu.w, gpu.r, gpu.p, gpu.Ap, nx, ny, ldy, alpha, true);
+        const double Bw = dot_gpu(gpu.B, gpu.w);
+        const double rw = dot_gpu(gpu.r, gpu.w);
+        const double J = -0.5 * (Bw + rw);
+        if (J > J_prev + 1e-10 * fabs(J_prev)) {
+            update_solution_gpu<<<grid, block>>>(gpu.w, gpu.r, gpu.p, gpu.Ap, nx, ny, ldy, -alpha, false);
             if (restart_flg) {
                 stop = "J";
                 break;
             }
-            residual(w,r,G,Q);
-            preconditioner(r,z,Q);
-            p = z;
-            zr = dot(z,r);
+            exchange_gpu(gpu.w);
+            A_gpu(gpu.w, gpu.r);
+            residual_gpu<<<grid, block>>>(gpu.r, gpu.G, nx, ny, ldy);
+            precondition_gpu<<<grid, block>>>(gpu.r, gpu.z, gpu.Q, nx, ny, ldy, diag);
+            update_direction_gpu<<<grid, block>>>(gpu.p, gpu.z, nx, ny, ldy, 0.0);
+            zr = dot_gpu(gpu.z, gpu.r);
             restart_flg = true;
             restart_counter++;
             continue;
         }
         J_prev = J;
         restart_flg = false;
-        diff = fabs(alpha) * sqrt(dot(p,p));
+        const double diff = fabs(alpha) * sqrt(dot_gpu(gpu.p, gpu.p));
         if (diff < delta) {
             stop = "delta";
             break;
         }
-        preconditioner(r,z,Q);
-        double new_zr = dot(z,r);
-        double beta = new_zr / zr;
+        precondition_gpu<<<grid, block>>>(gpu.r, gpu.z, gpu.Q, nx, ny, ldy, diag);
+        const double new_zr = dot_gpu(gpu.z, gpu.r);
+        const double beta = new_zr / zr;
         zr = new_zr;
-        #pragma omp parallel for collapse(2)
-        for (int i=1; i<=nx; i++)
-            for (int j=1; j<=ny; j++) {
-                int ij = idx(i,j);
-                p[ij] = z[ij] + beta*p[ij];
-            }
+        update_direction_gpu<<<grid, block>>>(gpu.p, gpu.z, nx, ny, ldy, beta);
+    }
+
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        fprintf(stderr, "Rank %d: GPU solver failed\n", rank);
+        MPI_Abort(cart, EXIT_FAILURE);
     }
     double t = MPI_Wtime() - t0, tmax;
     int threads = 1;
@@ -503,6 +508,12 @@ int main(int argc, char** argv) {
         }
     #endif
     MPI_Reduce(&t, &tmax, 1, MPI_DOUBLE, MPI_MAX, 0, cart);
+    if (cudaMemcpy(w.data(), gpu.w, w.size() * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        fprintf(stderr, "Rank %d: can't copy solution from GPU\n", rank);
+        MPI_Abort(cart, EXIT_FAILURE);
+    }
+    cudaFree(dot_buffer_gpu);
+    cudaFree(gpu.storage);
     vector<double> full;
     gather_solution(w, full, rank, size);
     if (rank == 0) {
