@@ -20,6 +20,15 @@ int left, right, down, up;
 int coords[2], dims[2];
 MPI_Comm cart;
 MPI_Datatype coltype;
+double time_A = 0.0;
+double time_dot = 0.0;
+double time_precond = 0.0;
+double time_residual = 0.0;
+double time_update = 0.0;
+double time_rollback = 0.0;
+double time_direction = 0.0;
+double halo_mpi_time = 0.0;
+double dot_mpi_time = 0.0;
 
 int idx(int i, int j) {return i*ldy + j;}
 double x(int i) {return A1 + i*h1;}
@@ -71,6 +80,7 @@ void choose_dims(int p, int nxn, int nyn, int dims[2]) {
 }
 
 void exchange(vector<double>& f) {
+    const double mpi_start = MPI_Wtime();
     MPI_Sendrecv(&f[idx(nx,1)], ny, MPI_DOUBLE, right, 0,
                 &f[idx(0,1)], ny, MPI_DOUBLE, left, 0, cart, MPI_STATUS_IGNORE);
     MPI_Sendrecv(&f[idx(1,1)], ny, MPI_DOUBLE, left, 1,
@@ -79,6 +89,7 @@ void exchange(vector<double>& f) {
                 &f[idx(1,0)], 1, coltype, down, 2, cart, MPI_STATUS_IGNORE);
     MPI_Sendrecv(&f[idx(1,1)], 1, coltype, down, 3,
                 &f[idx(1,ny+1)], 1, coltype, up, 3, cart, MPI_STATUS_IGNORE);
+    halo_mpi_time += MPI_Wtime() - mpi_start;
 }
 
 void set_border(vector<double>& a) {
@@ -106,16 +117,21 @@ void set_border(vector<double>& a) {
 
 double dot(const vector<double>& u, const vector<double>& v) {
     double s = 0;
+    const double loop_start = MPI_Wtime();
     #pragma omp parallel for reduction(+:s) collapse(2)
     for (int i=1; i<=nx; i++)
         for (int j=1; j<=ny; j++)
             s += u[idx(i,j)] * v[idx(i,j)];
+    time_dot += MPI_Wtime() - loop_start;
     double S;
+    const double mpi_start = MPI_Wtime();
     MPI_Allreduce(&s, &S, 1, MPI_DOUBLE, MPI_SUM, cart);
+    dot_mpi_time += MPI_Wtime() - mpi_start;
     return h1*h2*S;
 }
 
 void A(const vector<double>& w, vector<double>& Aw, const vector<double>& Q) {
+    const double loop_start = MPI_Wtime();
     #pragma omp parallel for collapse(2)
     for (int i=1; i<=nx; i++)
         for (int j=1; j<=ny; j++) {
@@ -123,26 +139,31 @@ void A(const vector<double>& w, vector<double>& Aw, const vector<double>& Q) {
             Aw[ij] = - (w[idx(i+1,j)] - 2*w[ij] + w[idx(i-1,j)]) / (h1*h1)
                      - (w[idx(i,j+1)] - 2*w[ij] + w[idx(i,j-1)]) / (h2*h2) + Q[ij]*w[ij];
         }
+    time_A += MPI_Wtime() - loop_start;
 }
 
 void preconditioner(const vector<double>& r, vector<double>& z, const vector<double>& Q) {
+    const double loop_start = MPI_Wtime();
     #pragma omp parallel for collapse(2)
     for (int i=1; i<=nx; i++)
         for (int j=1; j<=ny; j++) {
             int ij = idx(i,j);
             z[ij] = r[ij] / (2/(h1*h1) + 2/(h2*h2) + Q[ij]);
         }
+    time_precond += MPI_Wtime() - loop_start;
 }
 
 void residual(vector<double>& w, vector<double>& r, vector<double>& G, const vector<double>& Q) {
     exchange(w);
     A(w,r,Q);
+    const double loop_start = MPI_Wtime();
     #pragma omp parallel for collapse(2)
     for (int i=1; i<=nx; i++)
         for (int j=1; j<=ny; j++) {
             int ij = idx(i,j);
             r[ij] = G[ij]-r[ij];
         }
+    time_residual += MPI_Wtime() - loop_start;
 }
 
 void gather_solution(const vector<double>& w, vector<double>& full, int rank, int size) {
@@ -179,6 +200,7 @@ void gather_solution(const vector<double>& w, vector<double>& full, int rank, in
 int main(int argc, char** argv) {
     int provided;
     MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
+    const double program_start = MPI_Wtime();
     int size, rank;
     MPI_Comm_size(MPI_COMM_WORLD, &size);
 
@@ -224,6 +246,7 @@ int main(int argc, char** argv) {
     vector<double> r(sz, 0.0), z(sz, 0.0), p(sz, 0.0), Ap(sz, 0.0);
     MPI_Barrier(cart);
     double t0 = MPI_Wtime();
+    const double init_time = t0 - program_start;
 
     residual(w,r,G,Q);
     vector<double> B = r;
@@ -240,6 +263,7 @@ int main(int argc, char** argv) {
         exchange(p);
         A(p,Ap,Q);
         double alpha = zr / dot(Ap,p);
+        const double update_start = MPI_Wtime();
         #pragma omp parallel for collapse(2)
         for (int i=1; i<=nx; i++)
             for (int j=1; j<=ny; j++) {
@@ -247,14 +271,17 @@ int main(int argc, char** argv) {
                 w[ij] += alpha * p[ij];
                 r[ij] -= alpha * Ap[ij];
             }
+        time_update += MPI_Wtime() - update_start;
         double J = -0.5 * (dot(B,w)+dot(r,w));
         if (J > J_prev + 1e-10*fabs(J_prev)) {
+            const double rollback_start = MPI_Wtime();
             #pragma omp parallel for collapse(2)
             for (int i=1; i<=nx; i++)
                 for (int j=1; j<=ny; j++) {
                     int ij = idx(i,j);
                     w[ij] -= alpha * p[ij];
                 }
+            time_rollback += MPI_Wtime() - rollback_start;
             if (restart_flg) {
                 stop = "J";
                 break;
@@ -278,12 +305,14 @@ int main(int argc, char** argv) {
         double new_zr = dot(z,r);
         double beta = new_zr / zr;
         zr = new_zr;
+        const double direction_start = MPI_Wtime();
         #pragma omp parallel for collapse(2)
         for (int i=1; i<=nx; i++)
             for (int j=1; j<=ny; j++) {
                 int ij = idx(i,j);
                 p[ij] = z[ij] + beta*p[ij];
             }
+        time_direction += MPI_Wtime() - direction_start;
     }
     double t = MPI_Wtime() - t0, tmax;
     int threads = 1;
@@ -295,8 +324,11 @@ int main(int argc, char** argv) {
         }
     #endif
     MPI_Reduce(&t, &tmax, 1, MPI_DOUBLE, MPI_MAX, 0, cart);
+    const double finish_start = MPI_Wtime();
     vector<double> full;
+    const double gather_start = MPI_Wtime();
     gather_solution(w, full, rank, size);
+    const double gather_time = MPI_Wtime() - gather_start;
     if (rank == 0) {
         printf("M=%d N=%d threads=%d procs=%d (%dx%d) iterations=%d time=%.6f stop=%s restart_counter=%d\n",
                M, N, threads, size, dims[0], dims[1], k, tmax, stop, restart_counter);
@@ -308,6 +340,22 @@ int main(int argc, char** argv) {
         }
     }
     MPI_Type_free(&coltype);
+    const double finish_end = MPI_Wtime();
+    double local_times[] = { init_time, finish_end - finish_start, finish_end - program_start,
+        time_A, time_dot, time_precond, time_residual, time_update, time_rollback, time_direction,
+        halo_mpi_time, dot_mpi_time, gather_time};
+    double max_times[13];
+    MPI_Reduce(local_times, max_times, 13, MPI_DOUBLE, MPI_MAX, 0, cart);
+    if (rank == 0) {
+        printf("init=%.6f finish=%.6f total=%.6f\n",
+            max_times[0], max_times[1], max_times[2]);
+        printf("A=%.6f dot=%.6f precondition=%.6f residual=%.6f "
+            "update=%.6f rollback=%.6f direction=%.6f\n",
+            max_times[3], max_times[4], max_times[5], max_times[6],
+            max_times[7], max_times[8], max_times[9]);
+        printf("mpi_halo=%.6f mpi_dot=%.6f\n", max_times[10], max_times[11]);
+        printf("mpi_gather=%.6f\n", max_times[12]);
+    }
     MPI_Finalize();
     return 0;
 }

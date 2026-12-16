@@ -122,6 +122,8 @@ struct GpuFields {
 GpuFields gpu = {};
 vector<double> halo_send;
 vector<double> halo_recv;
+double halo_mpi_time = 0.0;
+double dot_mpi_time = 0.0;
 const int dot_threads = 256;
 int dot_blocks = 0;
 double* dot_buffer_gpu = nullptr;
@@ -189,7 +191,9 @@ void exchange_gpu_edge(double* field_gpu, int send_start, int recv_start, int ro
     if (dest != MPI_PROC_NULL) {
         cudaMemcpy2D(halo_send.data(), width, field_gpu + send_start, gpu_pitch, width, rows, cudaMemcpyDeviceToHost);
     }
+    const double mpi_start = MPI_Wtime();
     MPI_Sendrecv(halo_send.data(), count, MPI_DOUBLE, dest, tag, halo_recv.data(), count, MPI_DOUBLE, source, tag, cart, MPI_STATUS_IGNORE);
+    halo_mpi_time += MPI_Wtime() - mpi_start;
     if (source != MPI_PROC_NULL) {
         cudaMemcpy2D(field_gpu + recv_start, gpu_pitch, halo_recv.data(), width, width, rows, cudaMemcpyHostToDevice);
     }
@@ -297,7 +301,9 @@ double dot_gpu(const double* u, const double* v) {
         MPI_Abort(cart, EXIT_FAILURE);
     }
     double global_sum;
+    const double mpi_start = MPI_Wtime();
     MPI_Allreduce(&local_sum, &global_sum, 1, MPI_DOUBLE, MPI_SUM, cart);
+    dot_mpi_time += MPI_Wtime() - mpi_start;
     return h1*h2*global_sum;
 }
 
@@ -335,6 +341,7 @@ void gather_solution(const vector<double>& w, vector<double>& full, int rank, in
 int main(int argc, char** argv) {
     int provided;
     MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
+    const double program_start = MPI_Wtime();
     int size, rank;
     MPI_Comm_size(MPI_COMM_WORLD, &size);
 
@@ -381,6 +388,7 @@ int main(int argc, char** argv) {
 
     MPI_Barrier(cart);
     double t0 = MPI_Wtime();
+    const double init_time = t0 - program_start;
 
     exchange_gpu(gpu.w);
     A_gpu(gpu.w, gpu.r);
@@ -446,6 +454,7 @@ int main(int argc, char** argv) {
     double t = MPI_Wtime() - t0, tmax;
     int threads = 1;
     MPI_Reduce(&t, &tmax, 1, MPI_DOUBLE, MPI_MAX, 0, cart);
+    const double finish_start = MPI_Wtime();
     if (cudaMemcpy(w.data(), gpu.w, w.size() * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess) {
         fprintf(stderr, "Rank %d: can't copy solution from GPU\n", rank);
         MPI_Abort(cart, EXIT_FAILURE);
@@ -453,7 +462,9 @@ int main(int argc, char** argv) {
     cudaFree(dot_buffer_gpu);
     cudaFree(gpu.storage);
     vector<double> full;
+    const double gather_start = MPI_Wtime();
     gather_solution(w, full, rank, size);
+    const double gather_time = MPI_Wtime() - gather_start;
     if (rank == 0) {
         printf("M=%d N=%d threads=%d procs=%d (%dx%d) iterations=%d time=%.6f stop=%s restart_counter=%d\n",
                M, N, threads, size, dims[0], dims[1], k, tmax, stop, restart_counter);
@@ -463,6 +474,18 @@ int main(int argc, char** argv) {
             fwrite(full.data(), sizeof(double), full.size(), f);
             fclose(f);
         }
+    }
+    const double finish_end = MPI_Wtime();
+    double local_times[] = {init_time, finish_end - finish_start, finish_end - program_start,
+        halo_mpi_time, dot_mpi_time, gather_time};
+    double max_times[6];
+    MPI_Reduce(local_times, max_times, 6, MPI_DOUBLE, MPI_MAX, 0, cart);
+    if (rank == 0) {
+        printf("init=%.6f finish=%.6f total=%.6f "
+            "mpi_halo=%.6f mpi_dot=%.6f\n",
+            max_times[0], max_times[1], max_times[2],
+            max_times[3], max_times[4]);
+        printf("mpi_gather=%.6f\n", max_times[5]);
     }
     MPI_Finalize();
     return 0;

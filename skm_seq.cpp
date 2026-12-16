@@ -21,11 +21,21 @@ double time_right_now() {
     return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
 
+double time_A = 0.0;
+double time_dot = 0.0;
+double time_precond = 0.0;
+double time_residual = 0.0;
+double time_update = 0.0;
+double time_rollback = 0.0;
+double time_direction = 0.0;
+
 double dot(const vector<double>& u, const vector<double>& v) {
     double s = 0;
+    const double loop_start = time_right_now();
     for (int i=1; i<M; i++)
         for (int j=1; j<N; j++)
             s += u[idx(i,j)] * v[idx(i,j)];
+    time_dot += time_right_now() - loop_start;
     return h1*h2*s;
 }
 
@@ -46,32 +56,39 @@ double mes(int i, int j) {
 }
 
 void A(const vector<double>& w, vector<double>& Aw, const vector<double>& Q) {
+    const double loop_start = time_right_now();
     for (int i=1; i<M; i++)
         for (int j=1; j<N; j++) {
             int ij = idx(i,j);
             Aw[ij] = - (w[idx(i+1,j)] - 2*w[ij] + w[idx(i-1,j)]) / (h1*h1)
                      - (w[idx(i,j+1)] - 2*w[ij] + w[idx(i,j-1)]) / (h2*h2) + Q[ij]*w[ij];
         }
+    time_A += time_right_now() - loop_start;
 }
 
 void preconditioner(const vector<double>& r, vector<double>& z, const vector<double>& Q) {
+    const double loop_start = time_right_now();
     for (int i=1; i<M; i++)
         for (int j=1; j<N; j++) {
             int ij = idx(i,j);
             z[ij] = r[ij] / (2/(h1*h1) + 2/(h2*h2) + Q[ij]);
         }
+    time_precond += time_right_now() - loop_start;
 }
 
 void residual(const vector<double>& w, vector<double>& r, const vector<double>& G, const vector<double>& Q) {
     A(w,r,Q);
+    const double loop_start = time_right_now();
     for (int i=1; i<M; i++)
         for (int j=1; j<N; j++) {
             int ij = idx(i,j);
             r[ij] = G[ij]-r[ij];
         }
+    time_residual += time_right_now() - loop_start;
 }
  
 int main(int argc, char** argv) {
+    const double program_start = time_right_now();
     M = atoi(argv[1]);
     N = atoi(argv[2]);
     double delta = atof(argv[3]);
@@ -114,19 +131,23 @@ int main(int argc, char** argv) {
         k++;
         A(p,Ap,Q);
         double alpha = zr / dot(Ap,p);
+        const double update_start = time_right_now();
         for (int i=1; i<M; i++)
             for (int j=1; j<N; j++) {
                 int ij = idx(i,j);
                 w[ij] += alpha * p[ij];
                 r[ij] -= alpha * Ap[ij];
             }
+        time_update += time_right_now() - update_start;
         double J = -0.5 * (dot(B,w)+dot(r,w));
         if (J > J_prev + 1e-10*fabs(J_prev)) {
+            const double rollback_start = time_right_now();
 		    for (int i=1; i<M; i++)
 		        for (int j=1; j<N; j++) {
 		            int ij = idx(i,j);
 		            w[ij] -= alpha * p[ij];
 		        }
+            time_rollback += time_right_now() - rollback_start;
 		    if (restart_flg) {
                 stop = "J";
                 break;
@@ -150,14 +171,17 @@ int main(int argc, char** argv) {
         double new_zr = dot(z,r);
         double beta = new_zr / zr;
         zr = new_zr;
+        const double direction_start = time_right_now();
         for (int i=1; i<M; i++)
             for (int j=1; j<N; j++) {
                 int ij = idx(i,j);
                 p[ij] = z[ij] + beta*p[ij];
             }
+        time_direction += time_right_now() - direction_start;
     }
     
     double t = time_right_now() - t0;
+    const double finish_start = time_right_now();
     int threads = 1;
     printf("M=%d N=%d threads=%d iterations=%d time=%.6f stop=%s restart_counter=%d\n",
        M, N, threads, k, t, stop, restart_counter);
@@ -168,6 +192,13 @@ int main(int argc, char** argv) {
     }
     fwrite(w.data(), sizeof(double), w.size(), f);
     fclose(f);
+    const double finish_end = time_right_now();
+    printf("init=%.6f finish=%.6f total=%.6f\n", t0 - program_start,
+        finish_end - finish_start, finish_end - program_start);
+    printf("A=%.6f dot=%.6f precondition=%.6f residual=%.6f "
+       "update=%.6f rollback=%.6f direction=%.6f\n",
+       time_A, time_dot, time_precond, time_residual,
+       time_update, time_rollback, time_direction);
     return 0;
 }
 
