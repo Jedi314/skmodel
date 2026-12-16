@@ -218,6 +218,49 @@ void exchange_gpu(double* field_gpu) {
     }
 }
 
+__global__ void residual_gpu(double* r, const double* G, int nx, int ny, int ldy) {
+    const int i = 1 + blockIdx.y * blockDim.y + threadIdx.y;
+    const int j = 1 + blockIdx.x * blockDim.x + threadIdx.x;
+    if (i > nx || j > ny) {
+        return;
+    }
+    const size_t ij = static_cast<size_t>(i) * ldy + j;
+    r[ij] = G[ij] - r[ij];
+}
+
+__global__ void precondition_gpu(const double* r, double* z, double* Q, int nx, int ny, int ldy, double diag) {
+    const int i = 1 + blockIdx.y * blockDim.y + threadIdx.y;
+    const int j = 1 + blockIdx.x * blockDim.x + threadIdx.x;
+    if (i > nx || j > ny) {
+        return;
+    }
+    const size_t ij = static_cast<size_t>(i) * ldy + j;
+    z[ij] = r[ij] / (diag + Q[ij]);
+}
+
+__global__ void update_solution_gpu(double* w, double* r, const double* p, const double* Ap, int nx, int ny, int ldy, double alpha, bool update_residual) {
+    const int i = 1 + blockIdx.y * blockDim.y + threadIdx.y;
+    const int j = 1 + blockIdx.x * blockDim.x + threadIdx.x;
+    if (i > nx || j > ny) {
+        return;
+    }
+    const size_t ij = static_cast<size_t>(i) * ldy + j;
+    w[ij] += alpha * p[ij];
+    if (update_residual) {
+        r[ij] -= alpha * Ap[ij];
+    }
+}
+
+__global__ void update_direction_gpu(double* p, const double* z, int nx, int ny, int ldy, double beta) {
+    const int i = 1 + blockIdx.y * blockDim.y + threadIdx.y;
+    const int j = 1 + blockIdx.x * blockDim.x + threadIdx.x;
+    if (i > nx || j > ny) {
+        return;
+    }
+    const size_t ij = static_cast<size_t>(i) * ldy + j;
+    p[ij] = (beta == 0.0) ? z[ij] : z[ij] + beta * p[ij];
+}
+
 void A(const vector<double>& w, vector<double>& Aw, const vector<double>& Q) {
     #pragma omp parallel for collapse(2)
     for (int i=1; i<=nx; i++)
