@@ -148,6 +148,9 @@ struct GpuFields {
 GpuFields gpu = {};
 vector<double> halo_send;
 vector<double> halo_recv;
+const int dot_threads = 256;
+int dot_blocks = 0;
+double* dot_buffer_gpu = nullptr;
 
 void prepare_gpu(const vector<double>& w, const vector<double>& G, const vector<double>& Q, int rank) {
     int device_count = 0;
@@ -185,6 +188,13 @@ void prepare_gpu(const vector<double>& w, const vector<double>& G, const vector<
     }
     halo_send.resize(max(nx, ny));
     halo_recv.resize(max(nx, ny));
+    dot_blocks = min(1024, (nx*ny + dot_threads - 1) / dot_threads);
+    const int part_count = dot_blocks * (dot_threads / 32);
+    const size_t dot_bytes = (part_count + 1) * sizeof(double);
+    if (cudaMalloc(&dot_buffer_gpu, dot_bytes) != cudaSuccess) {
+        fprintf(stderr, "Rank %d: can't allocate dot buffer\n", rank);
+        MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+    }
 }
 
 void A_gpu(const double* w_gpu, double* Aw_gpu) {
@@ -259,6 +269,58 @@ __global__ void update_direction_gpu(double* p, const double* z, int nx, int ny,
     }
     const size_t ij = static_cast<size_t>(i) * ldy + j;
     p[ij] = (beta == 0.0) ? z[ij] : z[ij] + beta * p[ij];
+}
+
+__device__ double warp_sum(double sum) {
+    for (int offset = 16; offset > 0; offset /= 2) {
+        sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    }
+    return sum;
+}
+
+__global__ void dot_parts(const double* u, const double* v, double* parts, int points, int ny, int ldy) {
+    const int first = blockIdx.x * blockDim.x + threadIdx.x;
+    const int step = gridDim.x * blockDim.x;
+    double sum = 0.0;
+    for (int k = first; k < points; k += step) {
+        const int i = 1 + k / ny;
+        const int j = 1 + k % ny;
+        const size_t ij = static_cast<size_t>(i) * ldy + j;
+        sum += u[ij] * v[ij];
+    }
+    sum = warp_sum(sum);
+    if (threadIdx.x % 32 == 0) {
+        const int warp = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+        parts[warp] = sum;
+    }
+}
+
+__global__ void dot_final(const double* parts, int count, double* result) {
+    double sum = 0.0;
+    for (int k = threadIdx.x; k < count; k += blockDim.x) {
+        sum += parts[k];
+    }
+    sum = warp_sum(sum);
+    if (threadIdx.x == 0) {
+        *result = sum;
+    }
+}
+
+double dot_gpu(const double* u, const double* v) {
+    const int part_count = dot_blocks * (dot_threads / 32);
+    double* result_gpu = dot_buffer_gpu + part_count;
+
+    dot_parts<<<dot_blocks, dot_threads>>>(u, v, dot_buffer_gpu, nx*ny, ny, ldy);
+    dot_final<<<1, 32>>>(dot_buffer_gpu, part_count, result_gpu);
+
+    double local_sum = 0.0;
+    if (cudaMemcpy(&local_sum, result_gpu, sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        fprintf(stderr, "Can't read GPU dot product\n");
+        MPI_Abort(cart, EXIT_FAILURE);
+    }
+    double global_sum;
+    MPI_Allreduce(&local_sum, &global_sum, 1, MPI_DOUBLE, MPI_SUM, cart);
+    return h1*h2*global_sum;
 }
 
 void A(const vector<double>& w, vector<double>& Aw, const vector<double>& Q) {
