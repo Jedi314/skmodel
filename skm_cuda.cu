@@ -143,9 +143,11 @@ struct GpuFields {
     double* B;
     double* Q;
     double* G;
-}
+};
 
 GpuFields gpu = {};
+vector<double> halo_send;
+vector<double> halo_recv;
 
 void prepare_gpu(const vector<double>& w, const vector<double>& G, const vector<double>& Q, int rank) {
     int device_count = 0;
@@ -166,13 +168,13 @@ void prepare_gpu(const vector<double>& w, const vector<double>& G, const vector<
         MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
     }
     gpu.w = gpu.storage;
-    gpu.r = gpu.w + count;
-    gpu.z = gpu.r + 2*count;
-    gpu.p = gpu.z + 3*count;
-    gpu.Ap = gpu.p + 4*count;
-    gpu.B = gpu.Ap + 5*count;
-    gpu.G = gpu.B + 6*count;
-    gpu.Q = gpu.G + 7*count;
+    gpu.r = gpu.storage + count;
+    gpu.z = gpu.storage + 2*count;
+    gpu.p = gpu.storage + 3*count;
+    gpu.Ap = gpu.storage + 4*count;
+    gpu.B = gpu.storage + 5*count;
+    gpu.G = gpu.storage + 6*count;
+    gpu.Q = gpu.storage + 7*count;
 
     if ((cudaMemcpy(gpu.w, w.data(), bytes, cudaMemcpyHostToDevice)) != cudaSuccess ||
     (cudaMemcpy(gpu.G, G.data(), bytes, cudaMemcpyHostToDevice)) != cudaSuccess ||
@@ -181,12 +183,39 @@ void prepare_gpu(const vector<double>& w, const vector<double>& G, const vector<
         fprintf(stderr, "Rank %d: cannot initialize GPU arrays\n", rank);
         MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
     }
+    halo_send.resize(max(nx, ny));
+    halo_recv.resize(max(nx, ny));
 }
 
 void A_gpu(const double* w_gpu, double* Aw_gpu) {
     const dim3 block(32, 8);
     const dim3 grid((ny + block.x - 1) / block.x, (nx + block.y - 1) / block.y);
     Aoperator<<<grid, block>>>(w_gpu, Aw_gpu, gpu.Q, nx, ny, ldy, h1*h1, h2*h2);
+}
+
+void exchange_gpu_edge(double* field_gpu, int send_start, int recv_start, int rows, int cols, int dest, int source, int tag) {
+    const size_t width = static_cast<size_t>(cols) * sizeof(double);
+    const size_t gpu_pitch = static_cast<size_t>(ldy) * sizeof(double);
+    const int count = rows * cols;
+
+    if (dest != MPI_PROC_NULL) {
+        cudaMemcpy2D(halo_send.data(), width, field_gpu + send_start, gpu_pitch, width, rows, cudaMemcpyDeviceToHost);
+    }
+    MPI_Sendrecv(halo_send.data(), count, MPI_DOUBLE, dest, tag, halo_recv.data(), count, MPI_DOUBLE, source, tag, cart, MPI_STATUS_IGNORE);
+    if (source != MPI_PROC_NULL) {
+        cudaMemcpy2D(field_gpu + recv_start, gpu_pitch, halo_recv.data(), width, width, rows, cudaMemcpyHostToDevice);
+    }
+}
+
+void exchange_gpu(double* field_gpu) {
+    if (dims[0] > 1) {
+        exchange_gpu_edge(field_gpu, idx(nx, 1), idx(0, 1), 1, ny, right, left, 0);
+        exchange_gpu_edge(field_gpu, idx(1, 1), idx(nx + 1, 1), 1, ny, left, right, 1);
+    }
+    if (dims[1] > 1) {
+        exchange_gpu_edge(field_gpu, idx(1, ny), idx(1, 0), nx, 1, up, down, 2);
+        exchange_gpu_edge(field_gpu, idx(1, 1), idx(1, nx + 1), nx, 1, down, up, 3);
+    }
 }
 
 void A(const vector<double>& w, vector<double>& Aw, const vector<double>& Q) {
