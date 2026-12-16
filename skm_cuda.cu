@@ -137,6 +137,10 @@ void prepare_gpu(const vector<double>& w, const vector<double>& G, const vector<
         fprintf(stderr, "Rank %d: cannot select GPU %d\n", rank, device);
         MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
     }
+    char pci_id[32] = {};
+    if (cudaDeviceGetPCIBusId(pci_id, sizeof(pci_id), device) == cudaSuccess) {
+        printf("Rank %d: GPU %d, PCI %s\n", rank, device, pci_id);
+    }
 
     const size_t count = w.size();
     const size_t bytes = count * sizeof(double);
@@ -198,7 +202,7 @@ void exchange_gpu(double* field_gpu) {
     }
     if (dims[1] > 1) {
         exchange_gpu_edge(field_gpu, idx(1, ny), idx(1, 0), nx, 1, up, down, 2);
-        exchange_gpu_edge(field_gpu, idx(1, 1), idx(1, nx + 1), nx, 1, down, up, 3);
+        exchange_gpu_edge(field_gpu, idx(1, 1), idx(1, ny + 1), nx, 1, down, up, 3);
     }
 }
 
