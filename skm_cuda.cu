@@ -5,9 +5,6 @@
 #include <algorithm>
 #include <mpi.h>
 #include <cuda_runtime.h>
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 using namespace std;
 
@@ -20,7 +17,6 @@ int nx, ny, gi0, gj0, ldy;
 int left, right, down, up;
 int coords[2], dims[2];
 MPI_Comm cart;
-MPI_Datatype coltype;
 
 int idx(int i, int j) {return i*ldy + j;}
 double x(int i) {return A1 + i*h1;}
@@ -71,17 +67,6 @@ void choose_dims(int p, int nxn, int nyn, int dims[2]) {
     }
 }
 
-void exchange(vector<double>& f) {
-    MPI_Sendrecv(&f[idx(nx,1)], ny, MPI_DOUBLE, right, 0,
-                &f[idx(0,1)], ny, MPI_DOUBLE, left, 0, cart, MPI_STATUS_IGNORE);
-    MPI_Sendrecv(&f[idx(1,1)], ny, MPI_DOUBLE, left, 1,
-                &f[idx(nx+1,1)], ny, MPI_DOUBLE, right, 1, cart, MPI_STATUS_IGNORE);
-    MPI_Sendrecv(&f[idx(1,ny)], 1, coltype, up, 2,
-                &f[idx(1,0)], 1, coltype, down, 2, cart, MPI_STATUS_IGNORE);
-    MPI_Sendrecv(&f[idx(1,1)], 1, coltype, down, 3,
-                &f[idx(1,ny+1)], 1, coltype, up, 3, cart, MPI_STATUS_IGNORE);
-}
-
 void set_border(vector<double>& a) {
     if (coords[1]==0)
         for (int i=0; i<=nx+1; i++) {
@@ -103,17 +88,6 @@ void set_border(vector<double>& a) {
             int gj = gj0+j-1;
             a[idx(nx+1,j)] = v0(x(M), y(gj));
         }
-}
-
-double dot(const vector<double>& u, const vector<double>& v) {
-    double s = 0;
-    #pragma omp parallel for reduction(+:s) collapse(2)
-    for (int i=1; i<=nx; i++)
-        for (int j=1; j<=ny; j++)
-            s += u[idx(i,j)] * v[idx(i,j)];
-    double S;
-    MPI_Allreduce(&s, &S, 1, MPI_DOUBLE, MPI_SUM, cart);
-    return h1*h2*S;
 }
 
 __global__ void Aoperator(const double* w, double* Aw, const double* Q,
@@ -323,36 +297,6 @@ double dot_gpu(const double* u, const double* v) {
     return h1*h2*global_sum;
 }
 
-void A(const vector<double>& w, vector<double>& Aw, const vector<double>& Q) {
-    #pragma omp parallel for collapse(2)
-    for (int i=1; i<=nx; i++)
-        for (int j=1; j<=ny; j++) {
-            int ij = idx(i,j);
-            Aw[ij] = - (w[idx(i+1,j)] - 2*w[ij] + w[idx(i-1,j)]) / (h1*h1)
-                     - (w[idx(i,j+1)] - 2*w[ij] + w[idx(i,j-1)]) / (h2*h2) + Q[ij]*w[ij];
-        }
-}
-
-void preconditioner(const vector<double>& r, vector<double>& z, const vector<double>& Q) {
-    #pragma omp parallel for collapse(2)
-    for (int i=1; i<=nx; i++)
-        for (int j=1; j<=ny; j++) {
-            int ij = idx(i,j);
-            z[ij] = r[ij] / (2/(h1*h1) + 2/(h2*h2) + Q[ij]);
-        }
-}
-
-void residual(vector<double>& w, vector<double>& r, vector<double>& G, const vector<double>& Q) {
-    exchange(w);
-    A(w,r,Q);
-    #pragma omp parallel for collapse(2)
-    for (int i=1; i<=nx; i++)
-        for (int j=1; j<=ny; j++) {
-            int ij = idx(i,j);
-            r[ij] = G[ij]-r[ij];
-        }
-}
-
 void gather_solution(const vector<double>& w, vector<double>& full, int rank, int size) {
     if (rank == 0) {
         full.assign((size_t)(M+1)*(N+1), 0.0);
@@ -409,9 +353,6 @@ int main(int argc, char** argv) {
     split(M-1, dims[0], coords[0], nx, gi0);
     split(N-1, dims[1], coords[1], ny, gj0);
     ldy = ny+2;
-    
-    MPI_Type_vector(nx, 1, ldy, MPI_DOUBLE, &coltype);
-    MPI_Type_commit(&coltype);
 
     size_t sz = (size_t)(nx+2) * (ny+2);
     vector<double> G(sz, 0.0), Q(sz, 0.0);
@@ -500,13 +441,6 @@ int main(int argc, char** argv) {
     }
     double t = MPI_Wtime() - t0, tmax;
     int threads = 1;
-    #ifdef _OPENMP
-        #pragma omp parallel
-        {
-            #pragma omp single
-            threads = omp_get_num_threads();
-        }
-    #endif
     MPI_Reduce(&t, &tmax, 1, MPI_DOUBLE, MPI_MAX, 0, cart);
     if (cudaMemcpy(w.data(), gpu.w, w.size() * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess) {
         fprintf(stderr, "Rank %d: can't copy solution from GPU\n", rank);
@@ -526,7 +460,6 @@ int main(int argc, char** argv) {
             fclose(f);
         }
     }
-    MPI_Type_free(&coltype);
     MPI_Finalize();
     return 0;
 }
