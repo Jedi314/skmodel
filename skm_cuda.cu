@@ -21,22 +21,41 @@ MPI_Comm cart;
 int idx(int i, int j) {return i*ldy + j;}
 double x(int i) {return A1 + i*h1;}
 double y(int j) {return A2 + j*h2;}
-double v0(double x, double y) {return sin(x+y);}
+__host__ __device__ double v0(double x, double y) {return sin(x+y);}
 
-double strip_mes(double c, double d, double t) {
+__device__ double strip_mes(double c, double d, double t) {
     if (t <= 0) return 0;
-    double high = min(d, sqrt(t));
-    double low = max(c, -sqrt(t));
+    double high = fmin(d, sqrt(t));
+    double low = fmax(c, -sqrt(t));
     if (high <= low) return 0;
     return t*(high-low) - (high*high*high-low*low*low)/3;
 }
 
-double mes(int i, int j) {
-    double a = min(x(i) - 0.5*h1, 1.0);
-    double b = min(x(i) + 0.5*h1, 1.0);
-    double c = y(j) - 0.5*h2;
-    double d = y(j) + 0.5*h2;
+__device__ double mes(double xi, double yj, double h1, double h2) {
+    double a = fmin(xi - 0.5*h1, 1.0);
+    double b = fmin(xi + 0.5*h1, 1.0);
+    double c = yj - 0.5*h2;
+    double d = yj + 0.5*h2;
     return strip_mes(c,d,b) - strip_mes(c,d,a);
+}
+
+__global__ void init_coefficients_gpu(double* G, double* Q, int nx, int ny, int ldy, int gi0, int gj0,
+				      double a1, double a2, double h1, double h2, double eps) {
+    const int i = 1 + blockIdx.y * blockDim.y + threadIdx.y;
+    const int j = 1 + blockIdx.x * blockDim.x + threadIdx.x;
+    if (i > nx || j > ny) {
+        return;
+    }
+
+    const size_t ij = static_cast<size_t>(i) * ldy + j;
+    const int gi = gi0+i-1;
+    const int gj = gj0+j-1;
+    const double xi = a1 + gi*h1;
+    const double yj = a2 + gj*h2;
+
+    double S_ij = mes(xi, yj, h1, h2);
+    Q[ij] = (h1*h2 - S_ij) / (h1*h2*eps*eps);
+    G[ij] = S_ij/(h1*h2) + Q[ij]*v0(xi,yj);
 }
 
 void split(int n, int P, int k, int& cnt, int& start) {
@@ -128,7 +147,7 @@ const int dot_threads = 256;
 int dot_blocks = 0;
 double* dot_buffer_gpu = nullptr;
 
-void prepare_gpu(const vector<double>& w, const vector<double>& G, const vector<double>& Q, int rank) {
+void prepare_gpu(const vector<double>& w, int rank) {
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
         fprintf(stderr, "Rank %d: no CUDA devices available\n", rank);
@@ -159,11 +178,9 @@ void prepare_gpu(const vector<double>& w, const vector<double>& G, const vector<
     gpu.G = gpu.storage + 6*count;
     gpu.Q = gpu.storage + 7*count;
 
-    if ((cudaMemcpy(gpu.w, w.data(), bytes, cudaMemcpyHostToDevice)) != cudaSuccess ||
-    (cudaMemcpy(gpu.G, G.data(), bytes, cudaMemcpyHostToDevice)) != cudaSuccess ||
-    (cudaMemcpy(gpu.Q, Q.data(), bytes, cudaMemcpyHostToDevice)) != cudaSuccess ||
-    (cudaMemset(gpu.p, 0, bytes)) != cudaSuccess) {
-        fprintf(stderr, "Rank %d: cannot initialize GPU arrays\n", rank);
+    if (cudaMemcpy(gpu.w, w.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemset(gpu.p, 0, bytes) != cudaSuccess) {
+        fprintf(stderr, "Rank %d: can't initialize GPU arrays\n", rank);
         MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
     }
     halo_send.resize(max(nx, ny));
@@ -366,26 +383,19 @@ int main(int argc, char** argv) {
     ldy = ny+2;
 
     size_t sz = (size_t)(nx+2) * (ny+2);
-    vector<double> G(sz, 0.0), Q(sz, 0.0);
-
-    for (int i=1; i<=nx; i++)
-        for (int j=1; j<=ny; j++) {
-            int ij = idx(i,j);
-            int gi = gi0+i-1;
-            int gj = gj0+j-1;
-            double S_ij = mes(gi,gj);
-            Q[ij] = (h1*h2 - S_ij) / (h1*h2*eps*eps);
-            G[ij] = S_ij/(h1*h2) + Q[ij]*v0(x(gi),y(gj));
-        }
-
     vector<double> w(sz, 0.0);
     set_border(w);
-
-    prepare_gpu(w, G, Q, rank);
+    prepare_gpu(w, rank);
     const dim3 block(32, 8);
     const dim3 grid((ny + block.x - 1) / block.x, (nx + block.y - 1) / block.y);
     const double diag = 2.0 / (h1*h1) + 2.0 / (h2*h2);
 
+    init_coefficients_gpu<<<grid, block>>>(gpu.G, gpu.Q, nx, ny, ldy, gi0, gj0, A1, A2, h1, h2, eps);
+
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        fprintf(stderr, "Rank %d: GPU coefficient initialization failed\n", rank);
+        MPI_Abort(cart, EXIT_FAILURE);
+    }
     MPI_Barrier(cart);
     double t0 = MPI_Wtime();
     const double init_time = t0 - program_start;
@@ -490,3 +500,4 @@ int main(int argc, char** argv) {
     MPI_Finalize();
     return 0;
 }
+
